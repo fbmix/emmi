@@ -1,0 +1,8 @@
+__pycache__
+.vscode
+out/
+build/
+dist/
+*.egg-info/
+_build
+_static

@@ -1,0 +1,6 @@
+--find-links https://download.pytorch.org/whl/torch_stable.html
+torch==2.3.0+cu118
+numpy
+scikit-learn
+pandas
+h5py
