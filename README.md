@@ -17,7 +17,7 @@ Please note that the code has only been tested on Linux distributions.
 1. **Clone the Repository**
 
     ```bash
-    git clone git@gitlab.uni-oldenburg.de:ml-oldb/expectation-maximization-for-mixture-models/full-em.git emmi
+    git clone git@github.com:salwig/emmi.git
     cd emmi/
     ```
 
