@@ -17,7 +17,7 @@ Please note that the code has only been tested on Linux distributions.
 1. **Clone the Repository**
 
     ```bash
-    git clone git@github.com:salwig/emmi.git
+    git clone git@github.com:variational-sublinear-clustering/emmi.git
     cd emmi/
     ```
 
