@@ -42,7 +42,7 @@ Please note that the code has only been tested on Linux distributions.
 ## Run the Demo
 
 After [installation](#installation), you will be able to run **EMMI**. Therefore, check out our [examples](./examples/README.md).
-The demo script fits various mixture models to a [dataset of digits](https://scikit-learn.org/stable/modules/generated/sklearn.datasets.load_digits.html) and reports the final training objectives of the trained models.
+The demo fits different types of Gaussian mixture models (including mixtures of factor analyzers) to a [dataset of hand-written digits](https://scikit-learn.org/stable/modules/generated/sklearn.datasets.load_digits.html). Final training objectives for each optimization run are reported.
 
 ## Related Publications
 
