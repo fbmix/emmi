@@ -1,6 +1,9 @@
+[![docs](https://img.shields.io/badge/docs-latest-blue.svg)](https://emmi-docs.readthedocs.io/)
+[![License: AFL-3.0](https://img.shields.io/badge/License-AFL--3.0-yellow.svg)](LICENSE)
+
 # EMMI
 
-**Efficient Mixture Model Implementations (EMMI)** is a [PyTorch](https://pytorch.org/) package for Expectation Maximization of mixture models. Refer to the [related publications](#related-publications) for more details. To get started, check out the documentation (**TODO**) and explore the provided [example](#run-the-demo).
+**Efficient Mixture Model Implementations (EMMI)** is a [PyTorch](https://pytorch.org/) package for Expectation Maximization of mixture models. Refer to the [related publications](#related-publications) for more details. To get started, check out the [documentation](https://emmi-docs.readthedocs.io/) and explore the provided [example](#run-the-demo).
 
 ## Installation
 
