@@ -1,4 +1,4 @@
-# Copyright (C) 2025 Machine Learning Lab of the University of Oldenburg 
+# Copyright (C) 2025 Machine Learning Lab of the University of Oldenburg
 # and Artificial Intelligence Lab of the University of Innsbruck.
 # Licensed under the Academic Free License version 3.0
 
@@ -14,11 +14,12 @@ from torch import Tensor
 from ..Models import Models
 
 from emmi.utils.init_params import data_variance, random_variance
+from emmi.utils.utils import overwrite_C_in_pos_0, overwrite_C_in_pos_1
 
 
 class Full(Models):
     """
-    Diagonal Gaussian Mixture Model.
+    Gaussian mixture model with full covariance matrices.
 
     Parameters
     ----------
@@ -26,23 +27,29 @@ class Full(Models):
         Number of components.
     D : int
         Dimensionality of the data.
-    covariance_type : {"isotropic", "diagonaltied", "diagonal"}
-        Type of covariance matrix.
+    covariance_type : str
+        Covariance parameterization selected by the ``Gaussian`` facade; this
+        implementation is for ``"full"`` covariance.
+    shared : bool, optional
+        Whether all components share one covariance matrix. Defaults to False.
     flat_prior : bool, optional
         Whether to use a flat prior for the mixture components. Defaults to False.
-    init_prior : Tensor or np.ndarray, optional
-        Initial values for the priors of the mixture components. Defaults to None.
-    init_means : Tensor, np.ndarray or None, optional
-        Initial values for the means of the mixture components. Defaults to None.
-    init_variance : Tensor, np.ndarray or None, optional
-        Initial values for the variance of the mixture components. Defaults to None.
+    init_prior : Tensor, np.ndarray or str, optional
+        Initial component probabilities or an initializer name. Defaults to
+        ``"flat"``.
+    init_means : Tensor, np.ndarray or str, optional
+        Initial component means or an initializer name. Defaults to
+        ``"kmeanspp"``.
+    init_variance : Tensor, np.ndarray or str, optional
+        Initial covariance matrices or an initializer name. Defaults to
+        ``"data_variance"``.
     reg_covar : float, optional
         Regularization strength for the covariance matrix. Defaults to 0.0.
     dtype : torch.dtype, optional
         Data type of the model parameters. Defaults to torch.float64.
     device : torch.device, optional
-        Device on which the model parameters should be allocated. Defaults to CPU.
-        Currently, only CPU is supported.
+        Device on which the model parameters should be allocated. Defaults to CUDA
+        when available, otherwise CPU.
 
     Attributes
     ----------
@@ -51,9 +58,7 @@ class Full(Models):
     means : Tensor
         mean values of the mixture components
     variance : Tensor
-        variances of the mixture components
-    pjc : Tensor
-        matrix containing log-joints or posteriors
+        Full covariance matrix, shared or component-wise.
     """
 
     def __init__(
@@ -80,13 +85,12 @@ class Full(Models):
             dtype=dtype,
             device=device,
         )
+        device = self.device
         # Class Gaussian has self.covariance_type, self._var_type is for internal use
         self._var_type = covariance_type
         self.shared = shared
         self._pi_factor = D * to.log(to.tensor([2 * math.pi], device=device))
         self.reg_covar = to.tensor(reg_covar, dtype=dtype, device=device)
-
-        self._init |= {"variance": init_variance} if type(init_variance) is str else {}
 
         if type(init_variance) in (Tensor, np.ndarray):
             self._check_variance(
@@ -99,6 +103,8 @@ class Full(Models):
                 dtype,
                 device,
             )
+        elif type(init_variance) is str:
+            self.variance = init_variance
         else:
             self.variance = (
                 to.full((D, D), 1.0, dtype=dtype, device=device)
@@ -129,58 +135,39 @@ class Full(Models):
             else to.zeros(C, dtype=to.int32, device=device)
         )
 
-    def _allocate(
-        self,
-        X: Tensor,
-        batch_size: int = None,
-        save_pjc: bool = True,
-        verbose: bool = False,
-    ) -> None:
-        """
-        Allocate resources that depend of N.
-
-        Parameters
-        ----------
-        N : int
-            The number of data points.
-        verbose : bool, optional
-            Whether to print verbose output. Defaults to False.
-
-        Returns
-        -------
-        None
-        """
+    def _allocate(self, X: Tensor, batch_size: int = None) -> None:
+        """Allocate the temporary precision-weighted data buffer."""
         _N = X.shape[0] if batch_size is None else batch_size
         self.X_prec = to.zeros(_N, self.D, dtype=self.dtype, device=self.device)
-        Models._allocate(self, X, batch_size, save_pjc, verbose)
 
-    def initialize(
+    def _initialize(
         self,
         X: Tensor,
         rng: np.random.generator | int | None = None,
         verbose: bool = False,
     ):
         C, D = self.C, self.D
-        Models.initialize(self, X, rng=rng, verbose=verbose)
+        Models._initialize(self, X, rng=rng, verbose=verbose)
 
-        if "variance" in self._init:
-            assert self._init["variance"] in (
+        if type(self.variance) is str:
+            assert self.variance in (
                 "data_variance",
                 "random",
-            ), f"Initialization method '{self._init['variance']}' for variance unknown."
-            if self._init["variance"] in ("data_variance",):
-                init_variance = data_variance(
-                    X, C, self.covariance_type, self.shared, verbose=verbose
-                )
-            elif self._init["variance"] in ("random",):
+            ), f"Initialization method '{self.variance}' for variance unknown."
+            kwargs = dict(
+                X=X,
+                C=C,
+                covariance_type=self.covariance_type,
+                shared=self.shared,
+                verbose=verbose,
+            )
+            if self.variance == "data_variance":
+                init_variance = data_variance(**kwargs)
+            elif self.variance == "random":
                 init_variance = random_variance(
-                    X,
-                    C,
-                    self.covariance_type,
-                    self.shared,
-                    self.reg_covar,
+                    **kwargs,
+                    reg_covar=self.reg_covar,
                     rng=rng,
-                    verbose=verbose,
                 )
             self._check_variance(
                 init_variance,
@@ -192,7 +179,6 @@ class Full(Models):
                 self.dtype,
                 self.device,
             )
-            self._init.pop("variance")
 
     def _precompute_batch(self, X: Tensor) -> float:
         """
@@ -217,6 +203,7 @@ class Full(Models):
         -------
         None
         """
+        indices_to_discard = []
         C, D = self._C_act, self.D
         to.log(self.prior, out=self.log_prior)
         aux_L = (
@@ -241,8 +228,7 @@ class Full(Models):
             self._log_det *= 2.0
         else:
             if self._info.sum() > 0:
-                indices = to.nonzero(self._info, as_tuple=True)[0]
-                self.discard(indices)
+                indices_to_discard += [to.nonzero(self._info, as_tuple=True)[0]]
             to.log(to.diagonal(aux_L, dim1=1, dim2=2), out=aux_CD)
             self._log_det[:] = aux_CD.sum(dim=1)
             self._log_det *= 2.0
@@ -260,6 +246,8 @@ class Full(Models):
             out=self._means_2_prec.view(C, 1, 1),
         )
         self._means_prec *= -2
+
+        return indices_to_discard
 
     def _E_step_ljs(self, X: Tensor, pjc: Tensor) -> None:
         """
@@ -430,7 +418,8 @@ class Full(Models):
         N : int
             Number of data points to generate.
         C : int, optional
-            If given, only data from this component are generated
+            If given, generate data only from the component at this index.
+            Defaults to sampling components according to their priors.
         add_noise : bool, optional
             Whether to add noise to the generated data. Defaults to True.
         seed : int, optional
@@ -439,7 +428,7 @@ class Full(Models):
         Returns
         -------
         Tensor
-            Synthetic data generated by the model.
+            Synthetic data with shape ``(N, D)``.
         """
         rng_kwargs = {}
         if seed is not None:
@@ -492,8 +481,7 @@ class Full(Models):
         Returns
         -------
         Tensor
-            Tensor of shape `(C, D, D)` representing the covariance matrices of the model.
-
+            Shape ``(D, D)`` for a shared covariance, otherwise ``(C, D, D)``.
         """
         return self.variance
 

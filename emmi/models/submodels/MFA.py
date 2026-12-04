@@ -1,4 +1,4 @@
-# Copyright (C) 2025 Machine Learning Lab of the University of Oldenburg 
+# Copyright (C) 2025 Machine Learning Lab of the University of Oldenburg
 # and Artificial Intelligence Lab of the University of Innsbruck.
 # Licensed under the Academic Free License version 3.0
 
@@ -14,6 +14,8 @@ from torch import Tensor
 from ..Models import Models
 
 from emmi.utils.init_params import uniform, data_variance, random_variance
+from emmi.utils.utils import overwrite_C_in_pos_0, overwrite_C_in_pos_1
+from emmi.utils.sanity import check_array
 
 
 class MFA(Models):
@@ -30,23 +32,28 @@ class MFA(Models):
         Dimensionality of the factors.
     flat_prior : bool, optional
         Whether to use a flat prior for the mixture components. Defaults to False.
-    init_prior : Tensor or np.ndarray, optional
-        Initial values for the priors of the mixture components. Defaults to None.
-    init_means : Tensor, np.ndarray or None, optional
-        Initial values for the means of the mixture components. Defaults to None.
-    init_A : Tensor, np.ndarray or None, optional
-        Initial values for the factor loading matrix A. Defaults to None.
-    init_variance : Tensor, np.ndarray or None, optional
-        Initial values for the variance of the mixture components. Defaults to None.
+    init_prior : Tensor, np.ndarray or str, optional
+        Initial component probabilities or an initializer name. Defaults to
+        ``"flat"``.
+    init_means : Tensor, np.ndarray or str, optional
+        Initial component means or an initializer name. Defaults to
+        ``"kmeanspp"``.
+    init_A : Tensor, np.ndarray or str, optional
+        Initial factor-loading matrices or an initializer name. Defaults to
+        ``"uniform"``.
+    init_variance : Tensor, np.ndarray or str, optional
+        Initial diagonal noise variances or an initializer name. Defaults to
+        ``"data_variance"``.
     shared : bool, optional
-        Whether the factor loading matrix A is shared among components. Defaults to False.
+        Whether the diagonal noise variances are shared across components.
+        Factor-loading matrices remain component-specific. Defaults to False.
     reg_covar : float, optional
         Regularization strength for the covariance matrix. Defaults to 1e-3.
     dtype : torch.dtype, optional
         Data type of the model parameters. Defaults to torch.float64.
     device : torch.device, optional
-        Device on which the model parameters should be allocated. Defaults to CPU.
-        Currently, only CPU is supported.
+        Device on which the model parameters should be allocated. Defaults to CUDA
+        when available, otherwise CPU.
 
     Attributes
     ----------
@@ -57,11 +64,7 @@ class MFA(Models):
     variance : Tensor
         variances of the mixture components
     A : Tensor
-        factor loading matrices
-    pjc : Tensor
-        matrix containing log-joints or posteriors
-    var_type : str
-        the used covariance type
+        Component-specific factor-loading matrices.
     """
 
     def __init__(
@@ -91,6 +94,7 @@ class MFA(Models):
             device=device,
         )
 
+        device = self.device
         self.H = H
         self._pi_factor = self.D * to.log(
             to.tensor([2 * math.pi], dtype=dtype, device=device)
@@ -98,20 +102,29 @@ class MFA(Models):
         self.shared = shared
         self.reg_covar = to.tensor(reg_covar, dtype=dtype, device=device)
 
-        self._init |= {"variance": init_variance} if type(init_variance) is str else {}
-        self._init |= {"A": init_A} if type(init_A) is str else {}
-
         if type(init_A) in (Tensor, np.ndarray):
-            init_A = to.from_numpy(init_A) if isinstance(init_A, np.ndarray) else init_A
-            assert init_A.shape == (C, D, H)
+            init_A = check_array(
+                init_A, name="init_A", shape=(C, D, H), dtype=self.dtype
+            )
             self.A = init_A.to(dtype=dtype, device=device)
+        elif type(init_A) is str:
+            self.A = init_A
         else:
             self.A = to.full((C, D, H), 1.0, dtype=dtype, device=device)
 
         if type(init_variance) in (Tensor, np.ndarray):
             self._check_variance(
-                init_variance, self.covariance_type, self.shared, C, D, self.reg_covar, dtype, device
+                init_variance,
+                self.covariance_type,
+                self.shared,
+                C,
+                D,
+                self.reg_covar,
+                dtype,
+                device,
             )
+        elif type(init_variance) is str:
+            self.variance = init_variance
         else:
             self.variance = to.full((C, D), 1.0, dtype=dtype, device=device)
 
@@ -144,27 +157,8 @@ class MFA(Models):
         self._T1 = None
         self._T2 = None
 
-    def _allocate(
-        self,
-        X: Tensor,
-        batch_size: int = None,
-        save_pjc: bool = True,
-        verbose: bool = False,
-    ) -> None:
-        """
-        Allocate resources that depend of N.
-
-        Parameters
-        ----------
-        N : int
-            The number of data points.
-        verbose : bool, optional
-            Whether to print verbose output. Defaults to False.
-
-        Returns
-        -------
-        None
-        """
+    def _allocate(self, X: Tensor, batch_size: int = None) -> None:
+        """Allocate temporary batch buffers used by the MFA updates."""
         C, D, H = self._C_act, self.D, self.H
         dtype, device = self.dtype, self.device
 
@@ -178,9 +172,7 @@ class MFA(Models):
         self._T1 = to.ones(C, _N, H + 1, dtype=self.dtype, device=device)
         self._T2 = to.ones(_N, C, H + 1, dtype=self.dtype, device=device)
 
-        Models._allocate(self, X, batch_size, save_pjc, verbose)
-
-    def initialize(
+    def _initialize(
         self,
         X: Tensor,
         rng: np.random.generator | int | None = None,
@@ -188,20 +180,26 @@ class MFA(Models):
     ):
         C, D = self.C, self.D
         rng = np.random.default_rng(rng)
-        Models.initialize(self, X, rng=rng, verbose=verbose)
+        Models._initialize(self, X, rng=rng, verbose=verbose)
 
-        if "variance" in self._init:
-            assert self._init["variance"] in (
+        if type(self.variance) is str:
+            assert self.variance in (
                 "data_variance",
                 "random",
-            ), f"Initialization method '{self._init['variance']}' for variance unknown."
-            if self._init["variance"] in ("data_variance",):
+            ), f"Initialization method '{self.variance}' for variance unknown."
+            if self.variance == "data_variance":
                 init_variance = data_variance(
                     X, C, self.covariance_type, self.shared, verbose=verbose
                 )
-            elif self._init["variance"] in ("random",):
+            elif self.variance == "random":
                 init_variance = random_variance(
-                    X, C, self.covariance_type, self.shared, self.reg_covar, rng=rng, verbose=verbose
+                    X,
+                    C,
+                    self.covariance_type,
+                    self.shared,
+                    self.reg_covar,
+                    rng=rng,
+                    verbose=verbose,
                 )
             self._check_variance(
                 init_variance,
@@ -213,14 +211,14 @@ class MFA(Models):
                 self.dtype,
                 self.device,
             )
-            self._init.pop("variance")
 
-        if "A" in self._init:
-            assert self._init["A"] in (
+        if type(self.A) is str:
+            assert self.A in (
                 "uniform",
-            ), f"Initialization method '{self._init['A']}' for A unknown."
-            self.A[:] = uniform(self.C, self.D, self.H, rng=rng, verbose=verbose)
-            self._init.pop("A")
+            ), f"Initialization method '{self.A}' for A unknown."
+            self.A = uniform(self.C, self.D, self.H, rng=rng, verbose=verbose).to(
+                dtype=self.dtype, device=self.device
+            )
 
     def _auxiliary(self) -> None:
         """
@@ -230,13 +228,13 @@ class MFA(Models):
         -------
         None
         """
+        indices_to_discard = []
         H = self.H
 
         to.log(self.prior, out=self.log_prior)
         to.div(1.0, self.variance, out=self._prec)
         if not to.isfinite(self._prec).all():
-            indices = to.where(to.isfinite(self._prec) == False)[0].unique()
-            self.discard(indices)
+            indices_to_discard += [(~to.isfinite(self._prec)).nonzero(as_tuple=True)[0]]
 
         to.mul(
             self._prec[:, :, None],
@@ -250,8 +248,7 @@ class MFA(Models):
         try:
             to.linalg.cholesky(self._LM, out=self._LMat)
         except to._C._LinAlgError:
-            indices = to.where(to.isfinite(self._LMat) == False)[0].unique()
-            self.discard(indices)
+            indices_to_discard += [(~to.isfinite(self._LMat)).nonzero(as_tuple=True)[0]]
 
         aux_CH = self._means_U.view(
             self._C_act, H
@@ -284,6 +281,8 @@ class MFA(Models):
 
         to.div(self.means, self.variance, out=self._means_prec)
         self._means_prec *= -2
+
+        return indices_to_discard
 
     def _E_step_ljs(
         self, X: Tensor, pjc: Tensor, start: int | None = None, end: int | None = None
@@ -411,6 +410,7 @@ class MFA(Models):
         None
         """
         H = self.H
+        indices_to_discard = []
 
         self.prior, self._prior_new = self._prior_new, self.prior
 
@@ -427,8 +427,7 @@ class MFA(Models):
         try:
             to.inverse(self._EE, out=self._EE)
         except to._C._LinAlgError:
-            indices = to.where(to.isfinite(self._EE) == False)[0].unique()
-            self.discard(indices)
+            indices_to_discard += [(~to.isfinite(self._EE)).nonzero(as_tuple=True)[0]]
 
         to.matmul(self._YE.transpose(0, 1), self._EE, out=self._AM.transpose(1, 2))
 
@@ -466,7 +465,7 @@ class MFA(Models):
         self._prior_new[:] = 0.0
         self._means_new[:] = 0.0
 
-        Models._M_step_finalize(self, N)
+        Models._M_step_finalize(self, N, indices_to_discard=indices_to_discard)
 
     def generate_data(
         self, N: int, C: int = None, add_noise: bool = True, seed: int = None
@@ -479,7 +478,8 @@ class MFA(Models):
         N : int
             Number of data points to generate.
         C : int, optional
-            If given, only data from this component are generated
+            If given, generate data only from the component at this index.
+            Defaults to sampling components according to their priors.
         add_noise : bool, optional
             Whether to add noise to the generated data. Defaults to True.
         seed : int, optional
@@ -488,7 +488,7 @@ class MFA(Models):
         Returns
         -------
         Tensor
-            Synthetic data generated by the model.
+            Synthetic data with shape ``(N, D)``.
         """
         rng_kwargs = {}
         if seed is not None:
@@ -529,12 +529,12 @@ class MFA(Models):
         Returns
         -------
         Tensor
-            Tensor of shape `(C, D, D)` representing the covariance matrices of the model.
+            Tensor of shape ``(C, D, D)``.
 
         Notes
         -----
-        - This method is intended for convenience and should only be used when the number of components `C` and the data dimensionality `D` are small to medium-sized.
-        - Storing full covariance matrices can be expensive for large `C` and `D`. In this case it is recommended to directly work with `variance` and/or `A`.
+        Constructing full matrices may use substantial memory for large models;
+        use ``variance`` and ``A`` directly when possible.
         """
         covar = to.diag_embed(self.variance)
         to.baddbmm(covar, self.A, self.A.transpose(1, 2), out=covar)
@@ -581,8 +581,12 @@ class MFA(Models):
             "_TV",
             "_T2",
         ]
-        self.overwrite_C_in_pos_0(C_in_pos_0, overwrite, overwrite_with, new_end)
-        self.overwrite_C_in_pos_1(C_in_pos_1, overwrite, overwrite_with, new_end)
+        overwrite_C_in_pos_0(
+            self.__dict__, C_in_pos_0, overwrite, overwrite_with, new_end
+        )
+        overwrite_C_in_pos_1(
+            self.__dict__, C_in_pos_1, overwrite, overwrite_with, new_end
+        )
 
         # _TU has to be contiguous in memory regarding C
         self._TU[:, overwrite] = self._TU[:, overwrite_with]
@@ -595,7 +599,7 @@ class MFA(Models):
         Returns
         -------
         int
-            The total number of trainable parameters.
+            Parameter count computed as ``C * (D * (H + 2) + 1) - 1``.
         """
         #  For each component the number of trainable parameters is:
         # - Mean: D

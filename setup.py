@@ -1,4 +1,4 @@
-# Copyright (C) 2025 Machine Learning Lab of the University of Oldenburg 
+# Copyright (C) 2025 Machine Learning Lab of the University of Oldenburg
 # and Artificial Intelligence Lab of the University of Innsbruck.
 # Licensed under the Academic Free License version 3.0
 
@@ -8,7 +8,7 @@ from setuptools import setup, find_packages
 
 setup(
     name="emmi",
-    version="0.1",
+    version="1.0",
     packages=find_packages(),
     zip_safe=False,
     install_requires=[
@@ -19,4 +19,7 @@ setup(
         "pandas",
         "h5py",
     ],
+    extras_require={
+        "test": ["pytest"],
+    },
 )

@@ -1,4 +1,4 @@
-# Copyright (C) 2025 Machine Learning Lab of the University of Oldenburg 
+# Copyright (C) 2025 Machine Learning Lab of the University of Oldenburg
 # and Artificial Intelligence Lab of the University of Innsbruck.
 # Licensed under the Academic Free License version 3.0
 
@@ -10,103 +10,14 @@ import numpy.typing as npt
 from abc import ABCMeta, abstractmethod
 from torch import Tensor
 
-# from torch.utils.data import DataLoader, Dataset
-import time
-import math
-import h5py
+import warnings
 import pandas as pd
-import itertools as it
-from pathlib import Path
 
-
-from emmi.utils.commons import format_with_prefix, format_time, profiler
 from emmi.utils.init_params import flat, afkmc2, kmeanspp, random_data
+from emmi.utils.utils import get_discard_indices, overwrite_C_in_pos_0
+from emmi.utils.sanity import check_array
 
-
-class DataLoader:
-    """
-    DataLoader for batching datasets.
-
-    This class provides an iterator over the data set, dividing it into mini-batches
-    of a specified size.
-
-    Parameters
-    ----------
-    X : Tensor
-        The input data.
-    batch_size : int, optional
-        The batch size. If the total size of the dataset is not a multiple of the batch size,
-        the last batch will be smaller. Defaults to 1.
-    device : torch.device, optional
-        The device on which the computations will be performed. Defaults to CPU.
-        Currently, only CPU is supported.
-    """
-
-    def __init__(
-        self,
-        X: Tensor,
-        pjc: Tensor,
-        batch_size: int = 1,
-        dtype: to.dtype = to.float64,
-        device: to.device = None,
-    ) -> None:
-        N = X.shape[0]
-        C = pjc.shape[1]
-
-        self.N = N
-        self.X = X
-        self.pjc = pjc
-        self.pjc_gpu = (
-            to.zeros(batch_size, C, dtype=dtype, device=device)
-            if pjc.shape[0] == N and device.type == "cuda"
-            else None
-        )
-
-        self.device = device
-        batch_size = N if batch_size > N else batch_size
-
-        self.nbatches = N // batch_size
-        fit = N % batch_size == 0
-        if not fit:
-            self.nbatches += 1
-
-        self.start = [n * batch_size for n in range(self.nbatches)]
-        self.end = [n * batch_size for n in range(1, self.nbatches + 1)]
-        if not fit:
-            self.end[-1] = N
-
-        assert len(self.start) == self.nbatches
-        assert len(self.end) == self.nbatches
-
-    def __iter__(self):
-        """
-        Iterate over mini-batches of data.
-
-        Yields
-        -------
-        Tensor
-            mini-batches of data
-        int
-            start index
-        int
-            end index
-        int
-            number of elements.
-        """
-        pjc = self.pjc
-        for n in range(self.nbatches):
-            batch = self.X[self.start[n] : self.end[n]]
-            if self.pjc.shape[0] == self.N:
-                pjc = (
-                    self.pjc[self.start[n] : self.end[n]]
-                    if self.device.type == "cpu"
-                    else self.pjc_gpu
-                )
-            pjc = pjc[: self.end[n] - self.start[n]]
-            yield batch.to(self.device), pjc
-
-            if self.pjc.shape[0] == self.N:
-                self.pjc[self.start[n] : self.end[n]] = pjc.to(to.device("cpu"))
+from ..em.EM import EM
 
 
 class Models:
@@ -121,15 +32,17 @@ class Models:
         Dimensionality of the data.
     flat_prior : bool, optional
         Whether to use a flat prior for the mixture components. Defaults to False.
-    init_prior : Tensor or np.ndarray, optional
-        Initial values for the priors of the mixture components. Defaults to None.
-    init_means : Tensor or np.ndarray, optional
-        Initial values for the means of the mixture components. Defaults to None.
+    init_prior : Tensor, np.ndarray or str, optional
+        Initial component probabilities, or an initializer name. Defaults to
+        ``"flat"``.
+    init_means : Tensor, np.ndarray or str, optional
+        Initial component means, or an initializer name. Defaults to
+        ``"kmeanspp"``.
     dtype : torch.dtype, optional
         Data type of the model parameters. Defaults to torch.float64.
     device : torch.device, optional
-        Device on which the model parameters should be allocated. Defaults to CPU.
-        Currently, only CPU is supported.
+        Device on which the model parameters should be allocated. Defaults to CUDA
+        when available, otherwise CPU.
 
 
     Attributes
@@ -138,8 +51,8 @@ class Models:
         priors of the mixture components
     means : Tensor
         mean values of the mixture components
-    pjc : Tensor
-        matrix containing log-joints or posteriors
+    active : int
+        Number of components that have not been discarded.
     """
 
     __metaclass__ = ABCMeta
@@ -158,39 +71,29 @@ class Models:
         self._C_act = C
         self.D = D
         self.flat_prior = flat_prior
+        if device is None:
+            device = to.device("cuda" if to.cuda.is_available() else "cpu")
+        self.device = device
         self.eps = to.tensor([to.finfo(dtype).eps], dtype=dtype, device=device)
         self.dtype = dtype
-        self.device = device if device is not None else to.device("cpu")
-        self._objective_correction = 0.0
-
-        self._init = {
-            param: init
-            for param, init in zip(
-                ["prior", "means"],
-                [init_prior, init_means],
-            )
-            if type(init) is str
-        }
 
         if type(init_means) in (Tensor, np.ndarray):
-            init_means = (
-                to.from_numpy(init_means)
-                if isinstance(init_means, np.ndarray)
-                else init_means
+            init_means = check_array(
+                init_means, name="init_means", shape=(C, D), dtype=self.dtype
             )
-            assert init_means.shape == (C, D)
             self.means = init_means.to(dtype=dtype, device=device)
+        elif type(init_means) is str:
+            self.means = init_means
         else:
             self.means = to.rand((C, D), dtype=dtype, device=device)
 
         if type(init_prior) in (Tensor, np.ndarray):
-            init_prior = (
-                to.from_numpy(init_prior)
-                if isinstance(init_prior, np.ndarray)
-                else init_prior
+            init_prior = check_array(
+                init_prior, name="init_prior", shape=(C,), dtype=self.dtype
             )
-            assert init_prior.shape == (C,)
             self.prior = init_prior.to(dtype=dtype, device=device)
+        elif type(init_prior) is str:
+            self.prior = init_prior
         else:
             self.prior = to.full((C,), 1.0 / C, dtype=dtype, device=device)
 
@@ -198,117 +101,44 @@ class Models:
         self._prior_new = to.zeros(C, dtype=dtype, device=device)
         self.log_prior = to.zeros(C, dtype=dtype, device=device)
 
-        self.pjc = None
-        self._dl = None
-        self._lim = None
-        self._temp = None
+        self.em = None
 
-        self._log = []
+    def _allocate(self, X: Tensor, batch_size: int = None) -> None:
+        """Allocate subclass-specific buffers for the data or batch size."""
+        pass
 
-    def get_memory(self, verbose: bool = False) -> None:
-        """
-        Calculate the memory usage of all tensors in the object.
-
-        Parameters
-        ----------
-        verbose : bool, optional
-            Whether to print the memory usage. Defaults to False.
-
-        Returns
-        -------
-        float
-            memory usage in bytes
-        """
-        memory = 0.0
-        for name, item in self.__dict__.items():
-            if isinstance(item, Tensor):
-                memory += math.prod(item.shape) * item.element_size()
-        if verbose:
-            print(f"Memory required: {format_with_prefix(memory, 'b', base=1024)}")
-        return memory
-
-    def _allocate(
-        self,
-        X: Tensor,
-        batch_size: int = None,
-        save_pjc: bool = True,
-        verbose: bool = False,
-    ) -> None:
-        """
-        Allocate resources that depend of N.
-
-        Parameters
-        ----------
-        N : int
-            The number of data points.
-        verbose : bool, optional
-            Whether to print verbose output. Defaults to False.
-
-        Returns
-        -------
-        None
-        """
-        pjc_device = (
-            to.device("cpu") if save_pjc and batch_size is not None else self.device
-        )
-        _N = X.shape[0] if save_pjc else batch_size
-        allocate_pjc = (
-            self.pjc is None
-            or self.pjc.shape != (_N, self.C)
-            or self.pjc.device != pjc_device
-        )
-        self.pjc = (
-            to.zeros(
-                _N,
-                self._C_act,
-                dtype=self.dtype,
-                device=pjc_device,
-            )
-            if allocate_pjc
-            else self.pjc
-        )
-        self._dl = (
-            DataLoader(X, self.pjc, batch_size, self.dtype, self.device)
-            if batch_size is not None
-            else None
-        )
-        self._lim = to.zeros(_N, 1, dtype=self.dtype, device=self.device)
-        self._idx = to.zeros(_N, 1, dtype=int, device=self.device)
-        self.get_memory(verbose)
-
-    def initialize(
+    def _initialize(
         self,
         X: Tensor,
         rng: np.random.generator | int | None = None,
         verbose: bool = False,
     ):
-        if "prior" in self._init.keys():
-            assert self._init["prior"] in (
+        if type(self.prior) is str:
+            assert self.prior in (
                 "flat",
-            ), f"Initialization method '{self._init['prior']}' for prior unknown."
-            self.prior[:] = flat(self.C, dtype=self.prior.dtype, verbose=verbose)
-            self._init.pop("prior")
+            ), f"Initialization method '{self.prior}' for prior unknown."
+            self.prior = flat(self.C, dtype=self.dtype, verbose=verbose).to(
+                device=self.device
+            )
 
-        if "means" in self._init.keys():
+        if type(self.means) is str:
             init_functions = {
                 "kmeanspp": kmeanspp,
                 "afkmc2": afkmc2,
                 "random": random_data,
             }
             assert (
-                self._init["means"] in init_functions.keys()
-            ), f"Initialization method '{self._init['means']}' for means unknown."
+                self.means in init_functions.keys()
+            ), f"Initialization method '{self.means}' for means unknown."
 
-            self.means[:] = init_functions[self._init["means"]](
+            self.means = init_functions[self.means](
                 X, self.C, rng=rng, verbose=verbose
-            )
-
-            self._init.pop("means")
+            ).to(dtype=self.dtype, device=self.device)
 
     @abstractmethod
     def _precompute_batch(self, X: Tensor) -> float:
         """
-        Abstract method to precompute objective correction based on a btach.
+        Abstract method to precompute objective correction based on a batch.
 
         Parameters
         ----------
@@ -348,38 +178,6 @@ class Models:
         """
         pass
 
-    def _E_step_normalize(
-        self, pjc: Tensor, beta: float = 1.0, return_props: bool = False
-    ) -> float:
-        """
-        Iterates over the log-joint distributions and transforms them into posteriors.
-
-        Parameters
-        ----------
-        pjc : Tensor
-            log-joint distributions.
-
-        Returns
-        -------
-        float
-            the training objective
-        """
-        N = pjc.shape[0]
-        lim = self._lim[:N]
-        idx = self._idx[:N]
-
-        pjc *= beta
-        to.max(pjc, dim=1, keepdim=True, out=(lim, idx))
-        pjc -= lim
-        to.exp(pjc, out=pjc)
-        sum = pjc.sum(dim=1, keepdim=True)
-        pjc /= sum
-        if return_props:
-            return (sum * to.exp(lim)).flatten()
-        to.log(sum, out=sum)
-        to.add(sum, lim, out=sum)
-        return sum.sum()
-
     @abstractmethod
     def _M_step_update(self, X: Tensor) -> None:
         """
@@ -398,7 +196,7 @@ class Models:
         """
         pass
 
-    def _M_step_finalize(self, N: int) -> None:
+    def _M_step_finalize(self, N: int, indices_to_discard: list = []) -> None:
         """
         Finalize the M-step of the EM algorithm.
 
@@ -416,6 +214,7 @@ class Models:
         """
         if self.flat_prior:
             self._P_flat()
+        return indices_to_discard
 
     def _P_flat(self) -> None:
         """
@@ -427,80 +226,10 @@ class Models:
         """
         self.prior[:] = 1 / self._C_act
 
-    def _precompute(
-        self,
-        X: Tensor,
-    ) -> None:
-        """
-        Iterate over batches to precompute the objective correction for the E-step.
-
-        Parameters
-        ----------
-        X : Tensor
-            Input data.
-
-        Returns
-        -------
-        None
-        """
-        if self._dl is None:
-            self._objective_correction = self._precompute_batch(X)
-        else:
-            self._objective_correction = 0.0
-            for batch, _ in self._dl:
-                self._objective_correction += self._precompute_batch(batch)
-
-    def _EM_step_batch(
-        self,
-        X: Tensor,
-        pjc,
-        beta: float = 1.0,
-        fit: bool = True,
-    ):
-        self._E_step_ljs(X, pjc)
-        objective = self._E_step_normalize(pjc, beta)
-        if fit:
-            self._M_step_update(X, pjc)
-        return objective
-
-    def EM_step(
-        self,
-        X: Tensor,
-        beta: float = 1.0,
-        fit: bool = True,
-    ) -> float:
-        """
-        Perform one iteration of the EM algorithm.
-
-        Parameters
-        ----------
-        X : Tensor
-            Input data.
-        fit : bool, optional
-            Whether to fit the model to the input data (M-step). Defaults to True.
-
-        Returns
-        -------
-        float
-            The training objective.
-        """
-        N = X.shape[0]
-        self._auxiliary()
-
-        if self._dl is None:
-            objective = self._EM_step_batch(X, self.pjc, fit=fit, beta=beta)
-        else:
-            objective = 0.0
-            for batch, pjc in self._dl:
-                objective += self._EM_step_batch(batch, pjc, fit=fit, beta=beta)
-        if fit:
-            self._M_step_finalize(N)
-        objective += self._objective_correction
-        return -objective.item() / N
-
     def fit(
         self,
         X: Tensor | npt.NDArray,
+        em=None,
         eps: float = 1.0e-4,
         limit: int | None = 1000,
         batch_size: int | None = None,
@@ -515,17 +244,23 @@ class Models:
         Parameters
         ----------
         X : Tensor or np.ndarray
-            Input data.
+            Input data.a
+        em : EM or None, optional
+            EM instance to use. If omitted, a compatible stored instance is
+            reused or a new one is created.
         eps : float, optional
             Convergence threshold. Defaults to 1.0e-4.
         limit : int or None, optional
             Maximum number of iterations. None means no limit. Defaults to 1000.
+        rng : np.random.Generator, int or None, optional
+            Generator or seed for initialization. Defaults to None.
         batch_size : int or None, optional
             Size of mini-batches for training. Defaults to None, which uses the entire dataset.
         save_pjc : bool, optional
             Whether to save the full log-joint/posteriors matrix. Defaults to True.
         use_pretrainer : bool, optional
-            Whether to use pretraining. Defaults to False.
+            Whether to initialize the model using an isotropic pretraining fit.
+            Defaults to False.
         rng : np.random.Generator, int or None, optional
             Random number generator or seed for initialization. Defaults to None, which uses a random seed.
         verbose : bool, optional
@@ -538,13 +273,19 @@ class Models:
         log : pd.DataFrame
             a DataFrame with training history.
         """
-        assert (
-            isinstance(limit, int) or limit is None
-        ), "Limit has to be an integer or None"
-        assert isinstance(eps, float), "Eps has to be a float value"
+        if em is None and self.em is not None:
+            warnings.warn(
+                "An existing EM instance is being reused. If you are fitting on a new dataset, set self.em = None first.",
+                UserWarning,
+                stacklevel=2,
+            )
+        self.em = em or self.em
+        self.em = (
+            None if self.em is not None and self.em._C_act != self._C_act else self.em
+        )
 
         if use_pretrainer:
-            self.pretrainer(
+            self._pretrainer(
                 X=X,
                 eps=eps,
                 limit=limit,
@@ -552,21 +293,19 @@ class Models:
                 rng=rng,
                 verbose=verbose,
             )
-
-        for _ in self._fit(
-            X=X,
-            eps=eps,
-            limit=limit,
-            batch_size=batch_size,
-            save_pjc=save_pjc,
-            rng=rng,
-            verbose=verbose,
-        ):
-            pass
-        return self.objective, self.log
+        if self.em is None:
+            self.em = EM(
+                X=X,
+                C=self._C_act,
+                batch_size=batch_size,
+                save_pjc=save_pjc,
+                dtype=self.dtype,
+                device=self.device,
+            )
+        return self.em.fit(model=self, eps=eps, limit=limit, rng=rng, verbose=verbose)
 
     @abstractmethod
-    def pretrainer(
+    def _pretrainer(
         self,
         X: Tensor,
         eps: float = 1.0e-4,
@@ -594,144 +333,6 @@ class Models:
         """
         pass
 
-    def _fit(
-        self,
-        X: Tensor | npt.NDArray,
-        limit: int | None = 1000,
-        eps: float = 1.0e-4,
-        batch_size: int | None = None,
-        save_pjc: bool = True,
-        rng: np.random.Generator | int | None = None,
-        verbose: bool = False,
-    ) -> GeneratorExit:
-        """
-        This method fits the model to the input data using the EM algorithm and
-        yields the result for each iteration and is internally used by the '.fit()' method.
-        It can also serve as an interface for accessing the fitting process between iterations.
-
-        Parameters
-        ----------
-        X : Tensor or np.ndarray
-            Input data.
-        limit : int or None, optional
-            Maximum number of iterations. None means no limit. Defaults to 1000.
-        eps : float, optional
-            Convergence threshold. Defaults to 1.0e-4.
-        batch_size : int or None, optional
-            Size of mini-batches for training. Defaults to None, which uses the entire dataset.
-        save_pjc : bool, optional
-            Whether to save the final projection matrix. Defaults to True.
-        rng : np.random.Generator, int or None, optional
-            Random number generator or seed for initialization. Defaults to None, which uses a random seed.
-        verbose : bool, optional
-            Whether to print progress messages. Defaults to False.
-
-        Yields
-        -------
-        self
-            The object after each iteration.
-        """
-        assert (
-            isinstance(limit, int) or limit is None
-        ), "Limit has to be an integer or None"
-        assert isinstance(eps, float), "Eps has to be a float value"
-
-        X = (
-            to.from_numpy(X).to(dtype=self.dtype)
-            if isinstance(X, np.ndarray)
-            else X.to(dtype=self.dtype)
-        )
-        N = X.shape[0]
-
-        batch_size = None if batch_size is None or batch_size >= N else batch_size
-        save_pjc = True if batch_size is None else save_pjc
-
-        if batch_size is None:
-            X = X.to(device=self.device)
-
-        self._allocate(X, batch_size, save_pjc, verbose=verbose)
-        self.initialize(X=X, rng=rng, verbose=verbose)
-        self._precompute(X=X)
-
-        i = 0
-        while limit is None or i != limit:
-            active = self.active
-
-            tic = time.monotonic()
-            self.objective = self.EM_step(
-                X=X,
-                fit=True,
-            )
-            dt = time.monotonic() - tic
-
-            # show progress
-            if verbose:
-                self._message(i, dt, active)
-
-            self._log.append(
-                {
-                    "i": i,
-                    "active": self.active,
-                    "objective": self.objective,
-                    "eval": N * self._C_act,
-                    "time": dt,
-                }
-            )
-
-            # check for increasing lower bound
-            if i > 0:
-                if (
-                    self.objective > self._objective_last
-                    and not np.isclose(self.objective, self._objective_last)
-                    and verbose
-                ):
-                    print(
-                        f"Increasing objective (from {self._objective_last:<10.5f} to {self.objective:<10.5f})!",
-                        flush=True,
-                        end="\n\n",
-                    )
-            yield self
-            # convergence criterion
-            if i > 0:
-                if eps is not None and self._stop(eps):
-                    break
-
-            self._objective_last = self.objective
-            i += 1
-
-        if eps > 0.0 and i == limit:
-            print("Warning: Max. Iterations reached. Model did not converge.")
-
-        self.objective = self.EM_step(X=X, fit=False)
-
-    def _stop(self, e: float) -> bool:
-        """
-        Checks if the algorithm should stop based on the relative change of the training objective.
-
-        Parameters
-        ----------
-        e : float
-            Convergence threshold.
-
-        Returns
-        -------
-        bool
-            True if the relative change in the objective is less than the threshold, False otherwise.
-        """
-        return abs(self.objective / self._objective_last - 1) < e
-
-    @property
-    def log(self) -> pd.DataFrame:
-        """
-        The training history as a pandas DataFrame.
-
-        Returns
-        -------
-        pd.DataFrame
-            The training history.
-        """
-        return pd.DataFrame(self._log)
-
     def discard(self, indices: list | Tensor) -> tuple[list[int], list[int]]:
         """
         Discard mixture components based on the provided indices.
@@ -749,44 +350,14 @@ class Models:
             List of indices of the data points that was used to overwrite.
         """
 
-        indices = indices.tolist() if isinstance(indices, Tensor) else indices
-        # calculates indices that need to be overwritten and which indices to overwrite them
-        new_end = self._C_act - len(indices)
-        if new_end < 1:
-            raise RuntimeError("Refuse to remove last component!")
-
-        overwrite = list(it.takewhile(lambda i: i < new_end, indices))
-        overwrite_with = list(
-            set(range(new_end, self._C_act)) - set(indices[len(overwrite) :])
-        )
+        overwrite, overwrite_with, new_end = get_discard_indices(indices, self._C_act)
         self._C_act = new_end
 
-        if self.pjc is not None:
-            self.pjc[:, overwrite] = self.pjc[:, overwrite_with]
-            self.pjc = self.pjc[:, :new_end].contiguous()
-
-        if self._dl is not None:
-            self._dl.pjc = self.pjc
-            if self._dl.pjc_gpu is not None:
-                self._dl.pjc_gpu[:, overwrite] = self._dl.pjc_gpu[:, overwrite_with]
-                self._dl.pjc_gpu = self._dl.pjc_gpu[:, :new_end].contiguous()
-
         C_in_pos_0 = ["prior", "_prior_new", "log_prior", "means", "_means_new"]
-        self.overwrite_C_in_pos_0(C_in_pos_0, overwrite, overwrite_with, new_end)
-
+        overwrite_C_in_pos_0(
+            self.__dict__, C_in_pos_0, overwrite, overwrite_with, new_end
+        )
         return overwrite, overwrite_with
-
-    def overwrite_C_in_pos_0(self, parameters, overwrite, overwrite_with, new_end):
-        for name in parameters:
-            parameter = self.__dict__[name]
-            parameter[overwrite] = parameter[overwrite_with]
-            self.__dict__[name] = parameter[:new_end]
-
-    def overwrite_C_in_pos_1(self, parameters, overwrite, overwrite_with, new_end):
-        for name in parameters:
-            parameter = self.__dict__[name]
-            parameter[:, overwrite] = parameter[:, overwrite_with]
-            self.__dict__[name] = parameter[:, :new_end]
 
     @property
     def active(self) -> int:
@@ -816,6 +387,8 @@ class Models:
             Input data.
         batch_size : int or None, optional
             Size of mini-batches for computation. Defaults to None.
+        save_pjc : bool, optional
+            Whether to save the full log-joint/posteriors matrix. Defaults to True.
         verbose : bool, optional
             Whether to print messages. Defaults to False.
 
@@ -842,6 +415,8 @@ class Models:
             Input data.
         batch_size : int or None, optional
             Size of mini-batches for computation. Defaults to None.
+        save_pjc : bool, optional
+            Whether to save the full log-joint/posteriors matrix. Defaults to True.
         verbose : bool, optional
             Whether to print messages. Defaults to False.
 
@@ -850,26 +425,17 @@ class Models:
         float
             The negative log-likelihood of the model.
         """
-        X = (
-            to.from_numpy(X).to(dtype=self.dtype)
-            if isinstance(X, np.ndarray)
-            else X.to(dtype=self.dtype)
+        em = EM(
+            X=X,
+            C=self._C_act,
+            batch_size=batch_size,
+            save_pjc=save_pjc,
+            dtype=self.dtype,
+            device=self.device,
         )
-        N = X.shape[0]
+        return em.nll(model=self)
 
-        assert self.means is not None, "The Means have to be initialized!"
-
-        batch_size = None if batch_size is None or batch_size >= N else batch_size
-        save_pjc = True if batch_size is None else save_pjc
-
-        if batch_size is None:
-            X = X.to(device=self.device)
-
-        self._allocate(X, batch_size, save_pjc, verbose=verbose)
-        self._precompute(X=X)
-        return self.EM_step(X=X, fit=False)
-
-    def marginal_probabilities(
+    def log_prob(
         self,
         X: Tensor,
         batch_size: int | None = None,
@@ -877,9 +443,7 @@ class Models:
         verbose: bool = False,
     ) -> Tensor:
         """
-        Computes marginal probabilities p(x) for the input data `X`.
-
-        This function calculates the marginal probabilities for each data point in `X`.
+        Compute the log marginal data probability ``log p(x)`` for each observation.
 
         Parameters
         ----------
@@ -889,8 +453,51 @@ class Models:
             Size of mini-batches for computation. If None, the entire dataset `X` is processed
             at once. Smaller batch sizes may reduce memory usage, but increase computation time.
             Defaults to None.
-        save_pjc : bool
-            If True, saves total `NxC` the pjc matrix on the CPU. Defaults to False.
+        save_pjc : bool, optional
+            Whether to save the full log-joint/posteriors matrix. Defaults to True.
+        verbose : bool
+            If True, enables verbose output. Defaults to False.
+
+        Returns
+        -------
+        log_probabilities : Tensor
+            A tensor containing the computed log marginal probabilities for each instance in `X`.
+
+        Notes
+        -----
+        This function is currently only implemented for models where the objective correction is zero.
+
+        """
+        em = EM(
+            X=X,
+            C=self._C_act,
+            batch_size=batch_size,
+            save_pjc=save_pjc,
+            dtype=self.dtype,
+            device=self.device,
+        )
+        return em.log_prob(model=self, verbose=verbose)
+
+    def marginal_probabilities(
+        self,
+        X: Tensor,
+        batch_size: int | None = None,
+        save_pjc: bool = False,
+        verbose: bool = False,
+    ) -> Tensor:
+        """
+        Compute the marginal data probability ``p(x)`` for each observation.
+
+        Parameters
+        ----------
+        X : Tensor
+            Input data.
+        batch_size : int or None, optional
+            Size of mini-batches for computation. If None, the entire dataset `X` is processed
+            at once. Smaller batch sizes may reduce memory usage, but increase computation time.
+            Defaults to None.
+        save_pjc : bool, optional
+            Whether to save the full log-joint/posteriors matrix. Defaults to True.
         verbose : bool
             If True, enables verbose output. Defaults to False.
 
@@ -904,44 +511,59 @@ class Models:
         This function is currently only implemented for models where the objective correction is zero.
 
         """
-        X = (
-            to.from_numpy(X).to(dtype=self.dtype)
-            if isinstance(X, np.ndarray)
-            else X.to(dtype=self.dtype)
+        em = EM(
+            X=X,
+            C=self._C_act,
+            batch_size=batch_size,
+            save_pjc=save_pjc,
+            dtype=self.dtype,
+            device=self.device,
         )
-        N = X.shape[0]
-        beta = 1.0  # TODO: maybe pass as argument
+        return em.marginal_probabilities(model=self, verbose=verbose)
 
-        assert self.means is not None, "The Means have to be initialized!"
+    def topk_posterior(
+        self,
+        X: Tensor,
+        k: int,
+        beta: float = 1.0,
+        batch_size: int | None = None,
+        save_pjc: bool = False,
+        verbose: bool = False,
+    ) -> tuple[Tensor, Tensor]:
+        """
+        Compute normalized posterior probabilities for the top-k components.
 
-        batch_size = None if batch_size is None or batch_size >= N else batch_size
-        save_pjc = True if batch_size is None else save_pjc
+        Parameters
+        ----------
+        X : Tensor
+            Input data.
+        k : int
+            Number of components to return per observation.
+        beta : float, optional
+            Inverse temperature applied to log-joint scores before normalization. Defaults to 1.0.
+        batch_size : int or None, optional
+            Size of mini-batches for computation. Defaults to None.
+        save_pjc : bool, optional
+            Whether to save the full log-joint/posteriors matrix. Defaults to True.
+        verbose : bool, optional
+            Whether to print messages. Defaults to False.
 
-        if batch_size is None:
-            X = X.to(device=self.device)
-
-        self._allocate(X, batch_size, save_pjc, verbose=verbose)
-        self._precompute(X=X)
-
-        assert (
-            self._objective_correction == 0.0
-        ), "The function `marginal_probabilities()` is currently implemented only for models with an objective correction of zero."
-        self._auxiliary()
-
-        if self._dl is None:
-            self._E_step_ljs(X, self.pjc)
-            probabilities = self._E_step_normalize(
-                self.pjc, beta=beta, return_props=True
-            )
-        else:
-            probabilities = to.zeros(N, dtype=self.dtype)
-            for i, (batch, pjc) in enumerate(self._dl):
-                start, end = self._dl.start[i], self._dl.end[i]
-                self._E_step_ljs(batch, pjc)
-                probabilities[start:end] = self._E_step_normalize(
-                    pjc, beta=beta, return_props=True
-                ).cpu()
-        return probabilities
+        Returns
+        -------
+        values : Tensor
+            Posterior probabilities with shape ``(N, k)``.
+        indices : Tensor
+            Corresponding component indices with shape ``(N, k)``.
+        """
+        em = EM(
+            X=X,
+            C=self._C_act,
+            batch_size=batch_size,
+            save_pjc=save_pjc,
+            dtype=self.dtype,
+            device=self.device,
+        )
+        return em.topk_posterior(model=self, k=k, beta=beta, verbose=verbose)
 
     @abstractmethod
     def generate_data(
@@ -955,7 +577,8 @@ class Models:
         N : int
             Number of data points to generate.
         C : int, optional
-            If given, only data from this component are generated
+            If given, generate data only from the component at this index.
+            Defaults to sampling components according to their priors.
         add_noise : bool, optional
             Whether to add noise to the generated data. Defaults to True.
         seed : int, optional
@@ -964,18 +587,6 @@ class Models:
         Returns
         -------
         Tensor
-            Synthetic data generated by the model.
+            Synthetic data with shape ``(N, D)``.
         """
         pass
-
-    def _message(self, i, dt, active):
-        msg = f"Iteration {i+1} \n\t"
-        msg += f"Objective: {self.objective:<10.4f}\t"
-        msg += f"Time: {format_time(dt)}\t"
-        msg += f"Active Components: {self.active}/{self.C}\n"
-        msg += (
-            f"\tDiscarded {active - self.active} component(s)!\n"
-            if active != self.active
-            else ""
-        )
-        print(msg, flush=True)

@@ -1,4 +1,4 @@
-# Copyright (C) 2025 Machine Learning Lab of the University of Oldenburg 
+# Copyright (C) 2025 Machine Learning Lab of the University of Oldenburg
 # and Artificial Intelligence Lab of the University of Innsbruck.
 # Licensed under the Academic Free License version 3.0
 
@@ -14,11 +14,12 @@ from torch import Tensor
 from ..Models import Models
 
 from emmi.utils.init_params import data_variance, random_variance
+from emmi.utils.utils import overwrite_C_in_pos_0, overwrite_C_in_pos_1
 
 
 class Diagonal(Models):
     """
-    Diagonal Gaussian Mixture Model.
+    Gaussian mixture model with isotropic or diagonal covariance parameters.
 
     Parameters
     ----------
@@ -26,23 +27,30 @@ class Diagonal(Models):
         Number of components.
     D : int
         Dimensionality of the data.
-    covariance_type : {"isotropic", "diagonaltied", "diagonal"}
-        Type of covariance matrix.
+    covariance_type : {"isotropic", "diagonal"}
+        Covariance parameterization. ``"diagonal"`` with ``shared=True`` uses
+        one diagonal covariance for all components.
+    shared : bool, optional
+        Whether to share covariance parameters across components. Defaults to
+        False.
     flat_prior : bool, optional
         Whether to use a flat prior for the mixture components. Defaults to False.
-    init_prior : Tensor or np.ndarray, optional
-        Initial values for the priors of the mixture components. Defaults to None.
-    init_means : Tensor, np.ndarray or None, optional
-        Initial values for the means of the mixture components. Defaults to None.
-    init_variance : Tensor, np.ndarray or None, optional
-        Initial values for the variance of the mixture components. Defaults to None.
+    init_prior : Tensor, np.ndarray or str, optional
+        Initial values for the component probabilities or an initializer name.
+        Defaults to ``"flat"``.
+    init_means : Tensor, np.ndarray or str, optional
+        Initial values for the component means or an initializer name. Defaults
+        to ``"kmeanspp"``.
+    init_variance : Tensor, np.ndarray or str, optional
+        Initial covariance parameters or an initializer name. Defaults to
+        ``"data_variance"``.
     reg_covar : float, optional
         Regularization strength for the covariance matrix. Defaults to 1e-3.
     dtype : torch.dtype, optional
         Data type of the model parameters. Defaults to torch.float64.
     device : torch.device, optional
-        Device on which the model parameters should be allocated. Defaults to CPU.
-        Currently, only CPU is supported.
+        Device on which the model parameters should be allocated. Defaults to CUDA
+        when available, otherwise CPU.
 
     Attributes
     ----------
@@ -51,9 +59,7 @@ class Diagonal(Models):
     means : Tensor
         mean values of the mixture components
     variance : Tensor
-        variances of the mixture components
-    pjc : Tensor
-        matrix containing log-joints or posteriors
+        Stored isotropic or diagonal covariance parameters.
     """
 
     def __init__(
@@ -80,18 +86,26 @@ class Diagonal(Models):
             dtype=dtype,
             device=device,
         )
+        device = self.device
         # Class Gaussian has self.covariance_type, self._var_type is for internal use
         self._var_type = covariance_type
         self._shared = shared
         self._pi_factor = D * to.log(to.tensor([2 * math.pi], device=device))
         self.reg_covar = to.tensor(reg_covar, dtype=dtype, device=device)
 
-        self._init |= {"variance": init_variance} if type(init_variance) is str else {}
-
         if type(init_variance) in (Tensor, np.ndarray):
             self._check_variance(
-                init_variance, covariance_type, shared, C, D, self.reg_covar, dtype, device
+                init_variance,
+                covariance_type,
+                shared,
+                C,
+                D,
+                self.reg_covar,
+                dtype,
+                device,
             )
+        elif type(init_variance) is str:
+            self.variance = init_variance
         else:
             self.variance = to.full((C, D), 1.0, dtype=dtype, device=device)
 
@@ -108,52 +122,39 @@ class Diagonal(Models):
 
         self._X_2 = None
 
-    def _allocate(
-        self,
-        X: Tensor,
-        batch_size: int = None,
-        save_pjc: bool = True,
-        verbose: bool = False,
-    ) -> None:
-        """
-        Allocate resources that depend of N.
-
-        Parameters
-        ----------
-        N : int
-            The number of data points.
-        verbose : bool, optional
-            Whether to print verbose output. Defaults to False.
-
-        Returns
-        -------
-        None
-        """
+    def _allocate(self, X: Tensor, batch_size: int = None) -> None:
+        """Allocate the temporary squared-data buffer for the selected batch size."""
         _N = X.shape[0] if batch_size is None else batch_size
         self._X_2 = to.zeros(_N, self.D, dtype=self.dtype, device=self.device)
-        Models._allocate(self, X, batch_size, save_pjc, verbose)
 
-    def initialize(
+    def _initialize(
         self,
         X: Tensor,
         rng: np.random.generator | int | None = None,
         verbose: bool = False,
     ):
         C, D = self.C, self.D
-        Models.initialize(self, X, rng=rng, verbose=verbose)
+        Models._initialize(self, X, rng=rng, verbose=verbose)
 
-        if "variance" in self._init:
-            assert self._init["variance"] in (
+        if type(self.variance) is str:
+            assert self.variance in (
                 "data_variance",
                 "random",
-            ), f"Initialization method '{self._init['variance']}' for variance unknown."
-            if self._init["variance"] in ("data_variance",):
-                init_variance = data_variance(
-                    X, C, self.covariance_type, self.shared, verbose=verbose
-                )
-            elif self._init["variance"] in ("random",):
+            ), f"Initialization method '{self.variance}' for variance unknown."
+            kwargs = dict(
+                X=X,
+                C=C,
+                covariance_type=self.covariance_type,
+                shared=self.shared,
+                verbose=verbose,
+            )
+            if self.variance == "data_variance":
+                init_variance = data_variance(**kwargs)
+            elif self.variance == "random":
                 init_variance = random_variance(
-                    X, C, self.covariance_type, self.shared, self.reg_covar, rng=rng, verbose=verbose
+                    **kwargs,
+                    reg_covar=self.reg_covar,
+                    rng=rng,
                 )
             self._check_variance(
                 init_variance,
@@ -165,7 +166,6 @@ class Diagonal(Models):
                 self.dtype,
                 self.device,
             )
-            self._init.pop("variance")
 
     def _precompute_batch(self, X: Tensor) -> float:
         """
@@ -180,10 +180,6 @@ class Diagonal(Models):
         -------
         0.0
         """
-        if self._shared:
-            X_2 = self._X_2[: X.shape[0]]
-            to.pow(X, 2, out=X_2)
-            self._X_2_sum += X_2.sum(dim=0)
         return 0.0
 
     def _auxiliary(self) -> None:
@@ -194,11 +190,12 @@ class Diagonal(Models):
         -------
         None
         """
+        indices_to_discard = []
+
         to.log(self.prior, out=self.log_prior)
         to.div(1, self.variance, out=self._prec)
         if not to.isfinite(self._prec).all():
-            indices = to.where(to.isfinite(self._prec) == False)[0].unique()
-            self.discard(indices)
+            indices_to_discard += [to.where(to.isfinite(self._prec) == False)[0]]
 
         aux_CD = (
             self._means_prec
@@ -213,6 +210,8 @@ class Diagonal(Models):
 
         to.div(self.means, self.variance, out=self._means_prec)
         self._means_prec *= -2
+
+        return indices_to_discard
 
     def _E_step_ljs(self, X: Tensor, pjc: Tensor) -> None:
         """
@@ -270,7 +269,9 @@ class Diagonal(Models):
 
         self._prior_new += pjc.sum(dim=0)
         to.addmm(self._means_new, pjc.T, X, out=self._means_new)
-        if not self.shared:
+        if self.shared:
+            self._X_2_sum += X_2.sum(dim=0)
+        else:
             to.addmm(self._variance_new, pjc.T, X_2, out=self._variance_new)
 
     def _M_step_finalize(self, N: int) -> None:
@@ -342,6 +343,7 @@ class Diagonal(Models):
         self._S_shared += self._X_2_sum
         self.variance[:] = self._S_shared.sum()
         self.variance /= N * D
+        self._X_2_sum[:] = 0.0
 
     def _compute_isotropic_variance(self, N: int) -> Tensor:
         """
@@ -366,7 +368,7 @@ class Diagonal(Models):
         variance *= -1
         variance += self.variance.sum(dim=1) / self.prior
         variance /= D
-        self.variance[:] = variance[:,None]
+        self.variance[:] = variance[:, None]
 
     def _compute_diagonaltied_variance(self, N: int) -> None:
         """
@@ -388,6 +390,7 @@ class Diagonal(Models):
         self._S_shared += self._X_2_sum
         self.variance[:] = self._S_shared[None, :]
         self.variance /= N
+        self._X_2_sum[:] = 0.0
 
     def _compute_diagonal_variance(self) -> None:
         """
@@ -417,7 +420,8 @@ class Diagonal(Models):
         N : int
             Number of data points to generate.
         C : int, optional
-            If given, only data from this component are generated
+            If given, generate data only from the component at this index.
+            Defaults to sampling components according to their priors.
         add_noise : bool, optional
             Whether to add noise to the generated data. Defaults to True.
         seed : int, optional
@@ -426,7 +430,7 @@ class Diagonal(Models):
         Returns
         -------
         Tensor
-            Synthetic data generated by the model.
+            Synthetic data with shape ``(N, D)``.
         """
         rng_kwargs = {}
         if seed is not None:
@@ -456,12 +460,12 @@ class Diagonal(Models):
         Returns
         -------
         Tensor
-            Tensor of shape `(C, D, D)` representing the covariance matrices of the model.
+            Tensor of shape ``(C, D, D)``.
 
         Notes
         -----
-        - This method is intended for convenience and should only be used when the number of components `C` and the data dimensionality `D` are small to medium-sized.
-        - Storing full covariance matrices can be expensive for large `C` and `D`. In this case it is recommended to directly work with `variance`.
+        Constructing full matrices may use substantial memory for large models;
+        use ``variance`` directly when possible.
         """
         return to.diag_embed(self.variance)
 
@@ -483,9 +487,12 @@ class Diagonal(Models):
         C_in_pos_0 = [
             "variance",
             "_prec",
-            "_variance_new",
             "_means_prec",
             "_means_2_prec",
             "_log_det",
         ]
-        self.overwrite_C_in_pos_0(C_in_pos_0, overwrite, overwrite_with, new_end)
+        if not self.shared:
+            C_in_pos_0.append("_variance_new")
+        overwrite_C_in_pos_0(
+            self.__dict__, C_in_pos_0, overwrite, overwrite_with, new_end
+        )

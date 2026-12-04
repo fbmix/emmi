@@ -1,4 +1,4 @@
-# Copyright (C) 2025 Machine Learning Lab of the University of Oldenburg 
+# Copyright (C) 2025 Machine Learning Lab of the University of Oldenburg
 # and Artificial Intelligence Lab of the University of Innsbruck.
 # Licensed under the Academic Free License version 3.0
 
@@ -21,6 +21,7 @@ except:
 
 
 def flat(C: int, dtype: to.dtype = to.float64, verbose: bool = False):
+    """Return a length-``C`` tensor with equal component probabilities."""
     if verbose:
         print("Initialize Prior with 1/C...", flush=True)
     return to.ones(C, dtype=dtype) / C
@@ -32,6 +33,29 @@ def afkmc2(
     rng: np.random.Generator | int | None = None,
     verbose: bool = False,
 ):
+    """Initialize means with AFK-MC², falling back to sampled data points if unavailable.
+
+    Parameters
+    ----------
+    X : Tensor
+        Input data of shape ``(N, D)``.
+    C : int
+        Number of means to initialize; must not exceed the number of rows in ``X``.
+    rng : np.random.Generator, int or None, optional
+        Generator or seed for reproducibility. Defaults to None.
+    verbose : bool, optional
+        Whether to print initialization progress. Defaults to False.
+
+    Returns
+    -------
+    Tensor
+        Initialized means with shape ``(C, D)``.
+
+    Notes
+    -----
+    If the optional ``vamm`` implementation is unavailable, this function emits
+    a warning and uses :func:`random_data`.
+    """
     if IMPORT_AFKMC2:
         if verbose:
             print("Initialize Means with AFKMC²...", flush=True)
@@ -52,6 +76,24 @@ def kmeanspp(
     rng: np.random.Generator | int | None = None,
     verbose: bool = False,
 ):
+    """Initialize ``C`` means using scikit-learn's k-means++ algorithm.
+
+    Parameters
+    ----------
+    X : Tensor
+        Input data of shape ``(N, D)``.
+    C : int
+        Number of means to initialize.
+    rng : np.random.Generator, int or None, optional
+        Generator or seed for reproducibility. Defaults to None.
+    verbose : bool, optional
+        Whether to print initialization progress. Defaults to False.
+
+    Returns
+    -------
+    Tensor
+        Initialized means with shape ``(C, D)``.
+    """
     rng = np.random.default_rng(rng)
     seed = rng.integers(low=0, high=np.iinfo(np.uint32).max)
     trails = 2 + int(np.log(C))
@@ -71,6 +113,24 @@ def random_data(
     rng: np.random.Generator | int | None = None,
     verbose: bool = False,
 ):
+    """Initialize means by sampling ``C`` distinct rows from ``X``.
+
+    Parameters
+    ----------
+    X : Tensor
+        Input data of shape ``(N, D)``.
+    C : int
+        Number of data rows to sample; must not exceed ``N``.
+    rng : np.random.Generator, int or None, optional
+        Generator or seed for reproducibility. Defaults to None.
+    verbose : bool, optional
+        Whether to print initialization progress. Defaults to False.
+
+    Returns
+    -------
+    Tensor
+        Selected data with shape ``(C, D)``.
+    """
     if verbose:
         print("Initialize Means with random data points...", flush=True)
     rng = np.random.default_rng(rng)
@@ -90,16 +150,30 @@ def uniform(
     verbose: bool = False,
 ):
     """
-    Initialization of the parameters with shape=shp using uniformly distributed values between low and high.
-    Parameters, the number of distance evaluations
-    needed and the runtime are stored for bookkeeping or later usage.
+    Initialize factor-loading parameters with uniform random values.
 
     Parameters
     ----------
-        X: np.ndarray of shape (N, D)
-            the dataset
-        runtime: float
-            Runtime needed to find the means.
+    C : int
+        Number of components.
+    D : int
+        Number of features.
+    H : int
+        Number of latent factors.
+    low, high : float, optional
+        Inclusive lower and exclusive upper bounds for the sampled values.
+        Defaults to 0.0 and 1.0.
+    dtype : torch.dtype, optional
+        Output tensor dtype. Defaults to ``torch.float64``.
+    rng : np.random.Generator, int or None, optional
+        Generator or seed for reproducibility. Defaults to None.
+    verbose : bool, optional
+        Whether to print initialization progress. Defaults to False.
+
+    Returns
+    -------
+    Tensor
+        Initialized tensor with shape ``(C, D, H)``.
     """
     rng = np.random.default_rng(rng)
     if verbose:
@@ -119,22 +193,30 @@ def data_variance(
     verbose: bool = False,
 ):
     """
-    Initialization of the mean values using sciKit-learns k-means++. Means, indices, the number of distance evaluations
-    needed and the runtime are stored for bookkeeping or later usage.
+    Initialize covariance parameters from the empirical variance of ``X``.
 
     Parameters
     ----------
-        X: np.ndarray of shape (N, D)
-            the dataset
-        seed: int, default = None
-            the seed for the random number generator. If None, a random seed is used.
-        trails: int, default = None
-            Number of local trails seeding trials for each center (except the first). If None, the
-            recommended setting of 2+log(C) is used.
+    X : Tensor
+        Input observations of shape ``(N, D)``.
+    C : int
+        Number of components, used to replicate component-wise variances.
+    covariance_type : {"isotropic", "diagonal", "mfa", "full"}
+        Covariance parameterization.
+    shared : bool
+        Whether to return one shared covariance parameter set or one per
+        component.
+    means, indices : Tensor, optional
+        Reserved arguments; currently not used.
+    verbose : bool, optional
+        Whether to print initialization progress. Defaults to False.
 
-    See also
-    ----------
-    https://scikit-learn.org/stable/modules/generated/sklearn.cluster.kmeans_plusplus.html#sklearn.cluster.kmeans_plusplus
+    Returns
+    -------
+    Tensor
+        Empirical variance parameters. Shared isotropic, diagonal/MFA, and full
+        covariance outputs have shapes ``(1,)``, ``(D,)``, and ``(D, D)``,
+        respectively; unshared outputs have a leading component dimension.
     """
 
     N, D = X.shape
@@ -173,24 +255,33 @@ def random_variance(
     verbose: bool = False,
 ):
     """
-    Initializes variance parameters randomly.
+    Initialize covariance parameters from random values derived from a normal
+    distribution.
 
     Parameters
     ----------
-    X : npt.NDArray
-        The dataset from which the variances are to be initialized.
+    X : Tensor
+        Input data of shape ``(N, D)``; determines the output device and
+        feature dimension.
     C : int
-        The number of components.
-    covariance_type : str
-        The type of covariance structure. Must be one of `"isotropic"`, `"diagonaltied"`, `"mfatied"`, `"diagonal"`, `"mfa"` or `"full"`.
+        Number of components.
+    covariance_type : {"isotropic", "diagonal", "mfa", "full"}
+        Covariance parameterization.
+    shared : bool
+        Whether to create one shared parameter set or one per component.
+    reg_covar : float, optional
+        Minimum value applied to non-full diagonal variances. Defaults to
+        ``1e-3``.
+    dtype : torch.dtype, optional
+        Output tensor dtype. Defaults to ``torch.float64``.
     rng : np.random.Generator, int, or None, optional
-        The random number generator or seed used to generate the uniform distribution. If `None`, the default random number generator is used.
+        Generator or seed for reproducibility. Defaults to None.
     verbose : bool, optional
-        If `True`, prints a message indicating that the variances are being initialized. Default is `False`.
+        Whether to print initialization progress. Defaults to False.
 
     Returns
     -------
-    param : npt.NDArray
+    Tensor
         The initialized variance parameters. The shape of the output array depends on the `covariance_type`:
         - `"isotropic"`: `(1,)`
         - `"diagonaltied"` `(D,)`
@@ -225,5 +316,6 @@ def random_variance(
         )  # TODO: improve this
     else:
         to.square(var, out=var)
-        to.maximum(var, reg_covar, out=var)
+        minimum = to.as_tensor(reg_covar, dtype=var.dtype, device=var.device)
+        to.maximum(var, minimum, out=var)
     return var

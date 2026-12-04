@@ -1,4 +1,4 @@
-# Copyright (C) 2025 Machine Learning Lab of the University of Oldenburg 
+# Copyright (C) 2025 Machine Learning Lab of the University of Oldenburg
 # and Artificial Intelligence Lab of the University of Innsbruck.
 # Licensed under the Academic Free License version 3.0
 
@@ -14,10 +14,12 @@ from .submodels.Diagonal import Diagonal
 from .submodels.MFA import MFA
 from .submodels.Full import Full
 
+from emmi.utils.sanity import check_array
+
 
 class Gaussian(Diagonal, MFA, Full):
     """
-    Gaussian Mixture Model.
+    Gaussian mixture model supporting isotropic, diagonal, MFA, and full covariances.
 
     Parameters
     ----------
@@ -25,42 +27,77 @@ class Gaussian(Diagonal, MFA, Full):
         Number of components.
     D : int
         Dimensionality of the data.
-    H : int
-        Dimensionality of the factors. (Only used for "mfa" or "mfatied".)
-    covariance_type : {"isotropic", "diagonaltied", "diagonal", "mfatied", "mfa"}
-        Type of covariance matrix.
+    covariance_type : {"isotropic", "diagonal", "mfa", "full"}
+        Covariance parameterization.
+    shared : bool, optional
+        Whether covariance parameters are shared across components where
+        supported. Defaults to False.
+    H : int or None, optional
+        Number of latent factors. Required for ``"mfa"``; ignored otherwise.
+        Defaults to None.
     flat_prior : bool, optional
         Whether to use a flat prior for the mixture components. Defaults to False.
-    init_prior : Tensor, np.ndarray or "flat", optional
-        Initial values for the priors of the mixture components. Defaults to "flat", which initializes flat priors `1/C`.
-    init_means : Tensor, np.ndarray or {"afkmc2", "random"}, optional
-        Initial values for the means of the mixture components. "kmeanspp": k-means++ initialization."random": randomly selected data point. Defaults to "kmeanspp".
-    init_A : Tensor, np.ndarray or "uniform", optional
-        Initial values for the factor loading matrix A. Defaults to "uniform", which fills the factor loadings with uniform random numbers in [0, 1]. (Only used for "mfa" or "mfatied".)
-    init_variance : Tensor, np.ndarray or "data_variance", optional
-        Initial values for the variance of the mixture components. Defaults to "data_variance", which uses the variance of the data.
+    init_prior : Tensor, np.ndarray or str, optional
+        Initial component probabilities or initializer name. Defaults to
+        ``"flat"``.
+    init_means : Tensor, np.ndarray or str, optional
+        Initial component means or initializer name (``"kmeanspp"``,
+        ``"afkmc2"``, or ``"random"``). Defaults to ``"kmeanspp"``.
+    init_A : Tensor, np.ndarray or str, optional
+        Initial MFA factor-loading matrices or initializer name. Used only for
+        MFA; defaults to ``"uniform"``.
+    init_variance : Tensor, np.ndarray or str, optional
+        Initial covariance parameters or initializer name (``"data_variance"``
+        or ``"random"``). Defaults to ``"data_variance"``.
     reg_covar : float, optional
         Regularization strength for the covariance matrix. Defaults to 1e-3.
     dtype : torch.dtype, optional
         Data type of the model parameters. Defaults to torch.float64.
     device : torch.device, optional
-        Device on which the model parameters should be allocated. Defaults to CPU.
+        Device on which the model parameters should be allocated. Defaults to CUDA
+        when available, otherwise CPU.
 
     Attributes
     ----------
-    prior : Tensor
-        priors of the mixture components
-    means : Tensor
-        mean values of the mixture components
-    variance : Tensor
-        variances of the mixture components
-    A : Tensor
-        factor loading matrices (Only used for "mfa" or "mfatied".)
-    pjc : Tensor
-        matrix containing log-joints or posteriors
-    var_type : str
-        the used covariance type
-    TODO
+    C : int
+        Initial number of mixture components.
+    D : int
+        Dimensionality of the data.
+    active : int
+        Number of components that have not been discarded.
+    covariance_type : {"isotropic", "diagonal", "mfa", "full"}
+        Covariance parameterization used by the model.
+    shared : bool
+        Whether covariance parameters are shared across components.
+    flat_prior : bool
+        Whether the component priors are kept uniform.
+    dtype : torch.dtype
+        Data type of the model parameters.
+    device : torch.device
+        Device on which the model parameters are stored.
+    prior : Tensor or str
+        Mixture-component probabilities. May be an initializer name before
+        model initialization.
+    means : Tensor or str
+        Mixture-component means. May be an initializer name before model
+        initialization.
+    variance : Tensor or str
+        Variance parameters. May be an initializer name before
+        model initialization.
+    reg_covar : Tensor
+        Covariance regularization strength.
+    H : int
+        Number of latent factors. Available only for MFA models.
+    A : Tensor or str
+        Component-specific MFA factor-loading matrices, available only for MFA
+        models. May be an initializer name before model initialization.
+    covariances : Tensor
+        Covariance matrices derived from ``variance`` and, for MFA models,
+        ``A``. A shared full covariance has shape ``(D, D)``; otherwise the
+        shape is ``(active, D, D)`` after component discards, and
+        ``(C, D, D)`` otherwise.
+    em : EM or None
+        EM instance used to fit the model, or ``None`` before fitting.
     """
 
     def __init__(
@@ -109,6 +146,7 @@ class Gaussian(Diagonal, MFA, Full):
 
         elif covariance_type in ("mfa",):
             assert type(H) == int, f"Type of 'H' should be integer, but got '{type(H)}'"
+            assert H > 0, f"'H' should be positive, but got '{H}'"
             MFA.__init__(
                 self,
                 C=C,
@@ -145,47 +183,40 @@ class Gaussian(Diagonal, MFA, Full):
     def _check_variance(
         self, init_variance, covariance_type, shared, C, D, reg_covar, dtype, device
     ):
-        init_variance = (
-            to.from_numpy(init_variance)
-            if isinstance(init_variance, np.ndarray)
-            else init_variance
-        )
         if covariance_type == "isotropic" and shared:
-            assert init_variance.shape == (
-                1,
-            ), f"Shape of diagonal variance should be (1,), but got {init_variance.shape}"
+            init_variance = check_array(
+                init_variance, name="init_variance", shape=(1,), dtype=self.dtype
+            )
             init_variance = to.full((C, D), init_variance.item()).to(
                 dtype=dtype, device=device
             )
 
         if covariance_type == "isotropic" and not shared:
-            assert init_variance.shape == (
-                C,
-            ), f"Shape of diagonal variance should be (C,), but got {init_variance.shape}"
+            init_variance = check_array(
+                init_variance, name="init_variance", shape=(C,), dtype=self.dtype
+            )
             init_variance = to.tile(init_variance, (D, 1)).T.to(
                 dtype=dtype, device=device
             )
 
         if covariance_type in ("diagonal", "mfa") and shared:
-            assert init_variance.shape == (
-                D,
-            ), f"Shape of diagonal variance should be ({D},), but got {init_variance.shape}"
+            init_variance = check_array(
+                init_variance, name="init_variance", shape=(D,), dtype=self.dtype
+            )
             init_variance = to.tile(init_variance, (C, 1)).to(
                 dtype=dtype, device=device
             )
 
         if covariance_type in ("diagonal", "mfa") and not shared:
-            assert init_variance.shape == (
-                C,
-                D,
-            ), f"Shape of diagonal variance should be ({C,D}), but got {init_variance.shape}"
+            init_variance = check_array(
+                init_variance, name="init_variance", shape=(C, D), dtype=self.dtype
+            )
             init_variance = init_variance.to(dtype=dtype, device=device)
 
         if covariance_type == "full" and shared:
-            assert init_variance.shape == (
-                D,
-                D,
-            ), f"Shape of full variance should be ({D,D}), but got {init_variance.shape}"
+            init_variance = check_array(
+                init_variance, name="init_variance", shape=(D, D), dtype=self.dtype
+            )
             init_variance = init_variance.to(dtype=dtype, device=device)
             diag_view = to.diagonal(init_variance)
             if (diag_view < reg_covar).any():
@@ -194,11 +225,9 @@ class Gaussian(Diagonal, MFA, Full):
             # init_variance = to.tile(init_variance.view(-1), (C, 1)).view(C,D,D)
 
         if covariance_type == "full" and not shared:
-            assert init_variance.shape == (
-                C,
-                D,
-                D,
-            ), f"Shape of full variance should be ({C,D,D}), but got {init_variance.shape}"
+            init_variance = check_array(
+                init_variance, name="init_variance", shape=(C, D, D), dtype=self.dtype
+            )
             init_variance = init_variance.to(dtype=dtype, device=device)
             diag_view = to.diagonal(init_variance, offset=0, dim1=1, dim2=2)
             if (diag_view < reg_covar).any():
@@ -212,22 +241,16 @@ class Gaussian(Diagonal, MFA, Full):
 
         self.variance = init_variance
 
-    def initialize(
+    def _initialize(
         self,
         X: Tensor,
         rng: np.random.generator | int | None = None,
         verbose: bool = False,
     ) -> None:
-        """ """
-        return self._model.initialize(self, X, rng, verbose)
+        """Delegate initialization to the selected covariance implementation."""
+        return self._model._initialize(self, X, rng, verbose)
 
-    def _allocate(
-        self,
-        X: Tensor,
-        batch_size: int = None,
-        save_pjc: bool = True,
-        verbose: bool = False,
-    ) -> None:
+    def _allocate(self, X: Tensor, batch_size: int = None) -> None:
         """
         Allocate resources that depend of N.
 
@@ -242,7 +265,7 @@ class Gaussian(Diagonal, MFA, Full):
         -------
         None
         """
-        return self._model._allocate(self, X, batch_size, save_pjc, verbose)
+        return self._model._allocate(self, X, batch_size)
 
     def _precompute_batch(self, X: Tensor) -> float:
         """
@@ -335,7 +358,8 @@ class Gaussian(Diagonal, MFA, Full):
         N : int
             Number of data points to generate.
         C : int, optional
-            If given, only data from this component are generated
+            If given, generate data only from the component at this index.
+            Defaults to sampling components according to their priors.
         add_noise : bool, optional
             Whether to add noise to the generated data. Defaults to True.
         seed : int, optional
@@ -344,7 +368,7 @@ class Gaussian(Diagonal, MFA, Full):
         Returns
         -------
         Tensor
-            Synthetic data generated by the model.
+            Synthetic data with shape ``(N, D)``.
         """
         return self._model.generate_data(self, N, C, add_noise, seed)
 
@@ -357,7 +381,7 @@ class Gaussian(Diagonal, MFA, Full):
 
         - For `"full"` the covariance matrices are directly returned.
 
-        - For `"mfa"` or `"mfatied"`, the covariance matrix for each component is computed as:
+        - For `"mfa"` the covariance matrix for each component is computed as:
 
             .. math::
                 \\Sigma_c = A_c A_c^T + D_c
@@ -367,12 +391,15 @@ class Gaussian(Diagonal, MFA, Full):
         Returns
         -------
         Tensor
-            Tensor of shape `(C, D, D)` representing the covariance matrices of the model.
+            Covariance tensor. Its shape is ``(C, D, D)`` for component-wise
+            parameters; a shared full covariance is returned with shape
+            ``(D, D)``.
 
         Notes
         -----
-        - This method is intended for convenience and should only be used when the number of components `C` and the data dimensionality `D` are small to medium-sized.
-        - Storing full covariance matrices can be expensive for large `C` and `D`. In this case it is recommended to directly work with `variance` and/or `A`.
+        Constructing full covariance matrices may use substantial memory for
+        large component counts or feature dimensions. In that case, use
+        ``variance`` and, for MFA, ``A`` directly.
         """
         if self.covariance_type in ("full",):
             return self.variance
@@ -399,7 +426,7 @@ class Gaussian(Diagonal, MFA, Full):
         """
         return self._model.discard(self, indices)
 
-    def pretrainer(
+    def _pretrainer(
         self,
         X: Tensor | npt.NDArray,
         eps: float = 1.0e-4,
@@ -421,6 +448,8 @@ class Gaussian(Diagonal, MFA, Full):
             Maximum number of iterations. None means no limit. Defaults to 1000.
         batch_size : int, optional
             Size of mini-batches for training. Defaults to None.
+        rng : np.random.Generator, int or None, optional
+            Generator or seed for initialization. Defaults to None.
         verbose : bool, optional
             Whether to print progress messages. Defaults to False.
 
@@ -440,20 +469,20 @@ class Gaussian(Diagonal, MFA, Full):
             init_variance=to.ones(1),
             device=self.device,
         )
-        if "means" in self._init:
-            pretrainer._init["means"] = self._init.pop("means")
-        if "prior" in self._init:
-            pretrainer._init["prior"] = self._init.pop("prior")
         pretrainer.fit(
             X=X, limit=limit, eps=eps, batch_size=batch_size, rng=rng, verbose=verbose
         )
-        self._log = pretrainer._log
-
+        self.em = pretrainer.em
         self.means = pretrainer.means
-        self.variance[:] = pretrainer.variance[0, 0]
 
-        if "variance" in self._init:
-            self._init.pop("variance")
+        if self.covariance_type == "full":
+            self.variance = to.diag_embed(
+                pretrainer.variance[0] if self.shared else pretrainer.variance
+            )
+            # noise = self.reg_covar * (1 - to.eye(self.D, device=self.variance.device))
+            # self.variance = self.variance + noise
+        else:
+            self.variance = pretrainer.variance
 
         # if hasattr(self, "A"):
         #     self.A *= pretrainer.variance[0, 0]
